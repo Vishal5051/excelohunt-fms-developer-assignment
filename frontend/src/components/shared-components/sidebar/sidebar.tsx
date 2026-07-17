@@ -24,9 +24,12 @@ import {
     CheckSquare2,
     Zap,
     CalendarClock,
+    Activity,
+    AlertTriangle,
+    CircleX,
 } from 'lucide-react';
 import styles from './sidebar.module.css';
-import { useRouter, usePathname } from 'next/navigation';
+import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { NavItem } from '@/lib/types/auth';
 import ProfileModal from '@/components/profile/profile-modal';
 import { usePermissions } from '@/lib/hooks/usePermissions';
@@ -36,6 +39,7 @@ import { usePermissions } from '@/lib/hooks/usePermissions';
 const Sidebar = () => {
     const pathname = usePathname();
     const router = useRouter();
+    const searchParams = useSearchParams();
     const { isCollapsed, toggleSidebar, isMobileOpen, setMobileOpen } = useSidebarStore();
     const { user, logout } = useAuthStore();
     const [showProfileModal, setShowProfileModal] = useState(false);
@@ -67,7 +71,20 @@ const Sidebar = () => {
         : 'U';
 
     const isActive = (path: string) => pathname === path;
-
+    const controllerTab = searchParams.get('tab');
+    // console.log(controllerTab +"HEllo here is tab");
+    const isControllerTabActive = (tab: string) => {
+        return (
+            pathname === '/dashboard/controller' &&
+            controllerTab === tab
+        );
+    };
+    const isControllerUser =
+        user?.platform_role === 'controller' ||
+        (
+            user?.platform_role === 'member' &&
+            user?.workflow_role === 'interim_manager'
+        );
     return (
         <>
             {/* Sidebar Overlay (Mobile Only) */}
@@ -110,15 +127,125 @@ const Sidebar = () => {
 
                     {/* Dashboard */}
                     <button
-                        onClick={() => handleNavClick('/dashboard')}
-                        className={cn(styles.navItem, isActive('/dashboard') && styles.active)}
+                        // here handleNavClick is updated for controller and member role for directing user to the respective dashboard
+                        onClick={() => handleNavClick(isControllerUser
+                            ? '/dashboard/controller'
+                            : '/dashboard')}
+                        className={cn(styles.navItem, isControllerUser
+                            ? pathname === '/dashboard/controller' &&
+                            (!controllerTab || controllerTab === 'overview') &&
+                            styles.active
+                            : isActive('/dashboard') && styles.active)}
                     >
                         <LayoutDashboard className="h-5 w-5" />
                         <span className={cn(styles.navItemLabel, (isCollapsed && !isMobileOpen) && styles.hidden)}>
                             Dashboard
                         </span>
                     </button>
+                    <button
+                        onClick={() =>
+                            handleNavClick('/dashboard/controller?tab=instances')
+                        }
+                        className={cn(
+                            styles.navItem,
+                            isControllerTabActive('instances') && styles.active
+                        )}
+                    >
+                        <Activity className="h-5 w-5" />
 
+                        <span
+                            className={cn(
+                                styles.navItemLabel,
+                                isCollapsed && !isMobileOpen && styles.hidden
+                            )}
+                        >
+                            Active Instances
+                        </span>
+                    </button>
+
+                    <button
+                        onClick={() =>
+                            handleNavClick('/dashboard/controller?tab=users')
+                        }
+                        className={cn(
+                            styles.navItem,
+                            isControllerTabActive('users') && styles.active
+                        )}
+                    >
+                        <Users className="h-5 w-5" />
+
+                        <span
+                            className={cn(
+                                styles.navItemLabel,
+                                isCollapsed && !isMobileOpen && styles.hidden
+                            )}
+                        >
+                            Team Members
+                        </span>
+                    </button>
+
+                    <button
+                        onClick={() =>
+                            handleNavClick('/dashboard/controller?tab=overdue')
+                        }
+                        className={cn(
+                            styles.navItem,
+                            isControllerTabActive('overdue') && styles.active
+                        )}
+                    >
+                        <CircleX className="h-5 w-5" />
+
+                        <span
+                            className={cn(
+                                styles.navItemLabel,
+                                isCollapsed && !isMobileOpen && styles.hidden
+                            )}
+                        >
+                            Overdue Tasks
+                        </span>
+                    </button>
+
+                    <button
+                        onClick={() =>
+                            handleNavClick('/dashboard/controller?tab=rejections')
+                        }
+                        className={cn(
+                            styles.navItem,
+                            isControllerTabActive('rejections') && styles.active
+                        )}
+                    >
+                        <AlertTriangle className="h-5 w-5" />
+
+                        <span
+                            className={cn(
+                                styles.navItemLabel,
+                                isCollapsed && !isMobileOpen && styles.hidden
+                            )}
+                        >
+                            Task Rejections
+                        </span>
+                    </button>
+
+                    <button
+                        onClick={() =>
+                            handleNavClick('/dashboard/controller?tab=sla-requests')
+                        }
+                        className={cn(
+                            styles.navItem,
+                            isControllerTabActive('sla-requests') && styles.active
+                        )}
+                    >
+                        <CalendarClock className="h-5 w-5" />
+
+                        <span
+                            className={cn(
+                                styles.navItemLabel,
+                                isCollapsed && !isMobileOpen && styles.hidden
+                            )}
+                        >
+                            SLA Requests
+                        </span>
+                    </button>
                     {/* Dashboard for Controller */}
                     {(user?.platform_role === 'controller' || (user?.platform_role === 'member' && user?.workflow_role === 'interim_manager')) && (
                         <div>
