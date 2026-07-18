@@ -1,3 +1,4 @@
+import React, { Suspense } from "react";
 import type { Metadata, Viewport } from "next";
 import Script from "next/script";
 import { Geist, Geist_Mono } from "next/font/google";
@@ -75,7 +76,9 @@ export default function RootLayout({
         <Providers>
           <AnalyticsInit />
           <OnboardingManager />
-          <Sidebar />
+          <Suspense fallback={null}>
+            <Sidebar />
+          </Suspense>
           <HeartbeatProvider />
           <ContentWrapper>
             <main className="min-h-screen">{children}</main>

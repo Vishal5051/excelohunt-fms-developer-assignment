@@ -1,4 +1,5 @@
 import { getSupabase } from "../../config/supabase.js";
+import { calculateWorkingMinutes } from "../../utils/businessCalendar.js";
 
 function buildDateRange(query) {
   const now = new Date();
@@ -253,38 +254,60 @@ export const getTeamPerformance = async (c) => {
  */
 export const getWorkloadData = async (c) => {
   try {
-    const companyId = c.get("user").company_id;
+    const user = c.get("user");
+    if (!user) {
+      return c.json({ message: "Unauthorized" }, 401);
+    }
+
+    const isAuthorized = user.platform_role === "admin" || user.platform_role === "controller" || user.workflow_role === "interim_manager";
+    if (!isAuthorized) {
+      return c.json({ message: "Forbidden" }, 403);
+    }
+
+    const companyId = user.company_id;
     if (!companyId)
       return c.json({ message: "Could not determine company" }, 400);
 
     const query = c.req.query();
     const supabase = getSupabase(c.env);
 
-    // Build date range
-    let fromDate, toDate;
-    if (query.date) {
-      // Single day mode
-      const d = new Date(query.date);
-      fromDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-      toDate = new Date(
-        d.getFullYear(),
-        d.getMonth(),
-        d.getDate(),
-        23,
-        59,
-        59,
-        999,
-      );
+    // 1. Date handling
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    let dateStr = query.date;
+    if (dateStr) {
+      if (!datePattern.test(dateStr) || isNaN(Date.parse(dateStr))) {
+        return c.json({ message: "Invalid date format. Expected YYYY-MM-DD." }, 400);
+      }
     } else {
-      fromDate = query.from ? new Date(query.from) : new Date();
-      toDate = query.to ? new Date(query.to) : new Date();
-      fromDate.setHours(0, 0, 0, 0);
-      toDate.setHours(23, 59, 59, 999);
+      // Default to today's date in Asia/Kolkata
+      dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
     }
 
-    const fromISO = fromDate.toISOString();
-    const toISO = toDate.toISOString();
+    // Build target day boundaries in IST
+    const fromISO = `${dateStr}T00:00:00.000+05:30`;
+    const toISO = `${dateStr}T23:59:59.999+05:30`;
 
+    // 3. Load company details and holidays
+    const { data: company, error: companyError } = await supabase
+      .from("companies")
+      .select("work_start_time, work_end_time, working_days")
+      .eq("id", companyId)
+      .limit(1)
+      .single();
+
+    if (companyError || !company) {
+      return c.json({ message: "Company settings not found" }, 404);
+    }
+
+    const { data: holidays, error: holidaysError } = await supabase
+      .from("company_holidays")
+      .select("holiday_date")
+      .eq("company_id", companyId);
+
+    const dailyCapacityMinutes = calculateWorkingMinutes(fromISO, toISO, company, holidays || []);
+    const isNonWorkingDay = dailyCapacityMinutes === 0;
+
+    // Load active members for the company
     const { data: members, error: membersError } = await supabase
       .from("users")
       .select("id, name, platform_role, workflow_role, is_active")
@@ -297,262 +320,152 @@ export const getWorkloadData = async (c) => {
 
     const memberIds = members.map((m) => m.id);
 
-    // Query 1: All active tasks for these members (IN_PROGRESS, PENDING_APPROVAL, REJECTED)
-    const { data: activeTasks, error: activeErr } = await supabase
+    // 4. Task selection for the target day in IST (due date falls in range)
+    const { data: dayTasks, error: dayTasksError } = await supabase
       .from("tasks")
-      .select(
-        `
-                id, title, status, assigned_user_id,
-                turnaround_minutes, estimated_minutes, total_working_minutes,
-                assigned_at, due_date, submitted_at, approved_at, task_order,
-                instance:instance_id(id, name, status, client:client_id(id, name))
-            `,
-      )
-      .eq("company_id", companyId)
-      .in("assigned_user_id", memberIds)
-      .in("status", ["IN_PROGRESS", "PENDING_APPROVAL", "REJECTED"]);
-
-    if (activeErr) return c.json({ message: activeErr.message }, 400);
-
-    // Query 2: Tasks with due_date in the selected range (includes LOCKED, COMPLETED, etc.)
-    const { data: dueDateTasks, error: dueErr } = await supabase
-      .from("tasks")
-      .select(
-        `
-                id, title, status, assigned_user_id,
-                turnaround_minutes, estimated_minutes, total_working_minutes,
-                assigned_at, due_date, submitted_at, approved_at, task_order,
-                instance:instance_id(id, name, status, client:client_id(id, name))
-            `,
-      )
+      .select(`
+        id, title, status, assigned_user_id,
+        turnaround_minutes, estimated_minutes, total_working_minutes,
+        assigned_at, due_date, submitted_at, approved_at, task_order, is_manual, instance_id,
+        instance:instance_id(id, name, status, client:client_id(id, name))
+      `)
       .eq("company_id", companyId)
       .in("assigned_user_id", memberIds)
       .gte("due_date", fromISO)
       .lte("due_date", toISO);
 
-    if (dueErr) return c.json({ message: dueErr.message }, 400);
+    if (dayTasksError) return c.json({ message: dayTasksError.message }, 400);
 
-    // Query 3: Tasks completed in this range (submitted_at falls in range)
-    const { data: completedInRange, error: compErr } = await supabase
-      .from("tasks")
-      .select(
-        `
-                id, title, status, assigned_user_id,
-                turnaround_minutes, estimated_minutes, total_working_minutes,
-                assigned_at, due_date, submitted_at, approved_at, task_order,
-                instance:instance_id(id, name, status, client:client_id(id, name))
-            `,
-      )
-      .eq("company_id", companyId)
-      .in("assigned_user_id", memberIds)
-      .in("status", ["COMPLETED", "APPROVED"])
-      .gte("submitted_at", fromISO)
-      .lte("submitted_at", toISO);
-
-    if (compErr) return c.json({ message: compErr.message }, 400);
-
-    // Query 4: Tasks where these members are currently required to approve
-    const { data: approvalLevels, error: appErr } = await supabase
-      .from("task_approval_levels")
-      .select(
-        `
-                approver_id,
-                level_number,
-                task:task_id(
-                    id, title, status, assigned_user_id, current_level,
-                    turnaround_minutes, estimated_minutes, total_working_minutes,
-                    assigned_at, due_date, submitted_at, approved_at, task_order,
-                    instance:instance_id(id, name, status, client:client_id(id, name))
-                )
-            `,
-      )
-      .in("approver_id", memberIds)
-      .eq("status", "PENDING");
-
-    if (appErr) return c.json({ message: appErr.message }, 400);
-
-    // Query 5: Completed reviewer tasks in the date range
-    const { data: completedReviewerTasks, error: reviewerErr } = await supabase
-      .from("task_approval_history")
-      .select(
-        `
-                actor_id,
-                created_at,
-                task:task_id(
-                    id, title, status, assigned_user_id,
-                    turnaround_minutes, estimated_minutes, total_working_minutes,
-                    assigned_at, due_date, submitted_at, approved_at, task_order,
-                    instance:instance_id(id, name, status, client:client_id(id, name))
-                )
-            `,
-      )
-      .in("actor_id", memberIds)
-      .eq("action", "APPROVED")
-      .gte("created_at", fromISO)
-      .lte("created_at", toISO);
-
-    if (reviewerErr) return c.json({ message: reviewerErr.message }, 400);
-
-    // Merge and deduplicate by task id for general pool
-    const allTasksMap = new Map();
-    [
-      ...(activeTasks || []),
-      ...(dueDateTasks || []),
-      ...(completedInRange || []),
-      ...(completedReviewerTasks || []).map(r => r.task).filter(Boolean),
-    ].forEach((t) => {
-      // Only include tasks where the instance is NOT paused
-      if (t.instance?.status?.toUpperCase() !== "PAUSED") {
-        allTasksMap.set(t.id, t);
+    // Exclude tasks from paused instances (workflow tasks only)
+    const filteredTasks = (dayTasks || []).filter(t => {
+      if (t.instance && t.instance.status?.toUpperCase() === "PAUSED") {
+        return false;
       }
+      return true;
     });
-    const tasks = Array.from(allTasksMap.values());
+
+    // Fetch actual working minutes from performance logs for completed tasks on this date
+    const completedTaskIds = filteredTasks.filter(t => ["COMPLETED", "APPROVED"].includes(t.status?.toUpperCase())).map(t => t.id);
+    let perfLogs = [];
+    if (completedTaskIds.length > 0) {
+      const { data: logs, error: logsError } = await supabase
+        .from("task_performance_logs")
+        .select("task_id, actual_working_minutes")
+        .in("task_id", completedTaskIds);
+      if (!logsError && logs) {
+        perfLogs = logs;
+      }
+    }
 
     const now = new Date();
+    const todayIstStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
+
+    // Calculate remainingCapacityFromNow
+    let remainingCapacityFromNow = 0;
+    if (dateStr < todayIstStr) {
+      remainingCapacityFromNow = 0;
+    } else if (dateStr > todayIstStr) {
+      remainingCapacityFromNow = dailyCapacityMinutes;
+    } else {
+      remainingCapacityFromNow = calculateWorkingMinutes(now.toISOString(), toISO, company, holidays || []);
+    }
 
     // Group tasks by member
     const result = members.map((member) => {
-      // Tasks directly assigned to this member as a worker
-      const memberTasks = (tasks || []).filter(
-        (t) => t.assigned_user_id === member.id,
-      );
+      const memberTasks = filteredTasks.filter(t => t.assigned_user_id === member.id);
 
-      // Tasks where this member is the current approver (filter out paused instances)
-      const pendingApprovals = (approvalLevels || [])
-        .filter(
-          (l) =>
-            l.approver_id === member.id &&
-            l.task &&
-            l.task.status === "PENDING_APPROVAL" &&
-            l.task.current_level === l.level_number &&
-            l.task.instance?.status?.toUpperCase() !== "PAUSED",
-        )
-        .map((l) => ({ ...l.task, is_approval_task: true }));
+      const totalTasks = memberTasks.length;
+      const completedTasks = memberTasks.filter(t => ["COMPLETED", "APPROVED"].includes(t.status?.toUpperCase())).length;
+      const inProgressTasks = memberTasks.filter(t => ["IN_PROGRESS", "PENDING_APPROVAL", "REJECTED"].includes(t.status?.toUpperCase())).length;
+      const lockedTasks = memberTasks.filter(t => t.status?.toUpperCase() === "LOCKED").length;
 
-      // Completed reviewer tasks for this member in the date range
-      const completedReviewerTasksForMember = (completedReviewerTasks || [])
-        .filter((r) => r.actor_id === member.id && r.task && r.task.instance?.status?.toUpperCase() !== "PAUSED")
-        .map((r) => ({ ...r.task, is_approval_task: true, reviewer_completed_at: r.created_at }));
+      // 5. Assigned workload (estimated_minutes regardless of status)
+      let assignedMinutes = 0;
+      // 6. Completed workload
+      let completedAllocatedMinutes = 0;
+      let completedActualMinutes = 0;
+      // 7. Remaining workload
+      let remainingMinutes = 0;
 
-      // Combine all sets
-      const combinedPool = [...memberTasks, ...pendingApprovals, ...completedReviewerTasksForMember];
-      const deduplicated = Array.from(
-        new Map(combinedPool.map((t) => [t.id, t])).values(),
-      );
+      const shapedTasks = memberTasks.map((t) => {
+        const est = t.estimated_minutes || 0;
+        const isComplete = ["COMPLETED", "APPROVED"].includes(t.status?.toUpperCase());
 
-      // Filter tasks relevant to this date range
-      const relevantTasks = deduplicated.filter((t) => {
-        const dueDate = t.due_date ? new Date(t.due_date) : null;
-        const assignedAt = t.assigned_at ? new Date(t.assigned_at) : null;
-        const submittedAt = t.submitted_at ? new Date(t.submitted_at) : null;
-        const isDone = ["COMPLETED", "APPROVED"].includes(t.status);
+        // actual working minutes hierarchy
+        const log = perfLogs.find(l => l.task_id === t.id);
+        const act = log && log.actual_working_minutes !== null ? log.actual_working_minutes : (t.total_working_minutes || 0);
 
-        // 1. If task is completed, check relevance based on role
-        if (isDone) {
-          // For reviewer tasks, check when they approved it
-          if (t.is_approval_task && t.reviewer_completed_at) {
-            const reviewerCompletedAt = new Date(t.reviewer_completed_at);
-            return reviewerCompletedAt >= fromDate && reviewerCompletedAt <= toDate;
-          }
-          // For worker tasks, check when it was submitted
-          return (
-            submittedAt && submittedAt >= fromDate && submittedAt <= toDate
-          );
+        assignedMinutes += est;
+        if (isComplete) {
+          completedAllocatedMinutes += est;
+          completedActualMinutes += act;
+        } else {
+          remainingMinutes += est;
         }
 
-        // 2. If it's a pending approval for this person, it's ALWAYS relevant regardless of date range
-        // (as long as we are looking at 'Today' or the range includes current active time)
-        if (t.is_approval_task) return true;
-
-        // For non-completed tasks (IN_PROGRESS, LOCKED, etc.):
-        // 3. Due date falls in range
-        if (dueDate && dueDate >= fromDate && dueDate <= toDate) return true;
-        // 4. Was assigned during this range
-        if (assignedAt && assignedAt >= fromDate && assignedAt <= toDate)
-          return true;
-        // 5. Is currently active and was assigned before this range (spans into it)
-        if (
-          assignedAt &&
-          assignedAt < fromDate &&
-          ["IN_PROGRESS", "PENDING_APPROVAL", "REJECTED"].includes(t.status)
-        )
-          return true;
-
-        return false;
-      });
-
-      const totalTasks = relevantTasks.length;
-      const completedTasks = relevantTasks.filter(
-        (t) => t.status === "COMPLETED" || t.status === "APPROVED",
-      ).length;
-      const inProgressTasks = relevantTasks.filter((t) =>
-        ["IN_PROGRESS", "PENDING_APPROVAL", "REJECTED"].includes(t.status),
-      ).length;
-      const lockedTasks = relevantTasks.filter(
-        (t) => t.status === "LOCKED",
-      ).length;
-
-      // Total workload in minutes (use estimated_minutes = actual work hours, not turnaround SLA)
-      const totalMinutes = relevantTasks.reduce(
-        (sum, t) => sum + (t.estimated_minutes || 0),
-        0,
-      );
-      const completedMinutes = relevantTasks
-        .filter((t) => t.status === "COMPLETED" || t.status === "APPROVED")
-        .reduce((sum, t) => sum + (t.estimated_minutes || 0), 0);
-
-      // Shape tasks with time delta
-      const shapedTasks = relevantTasks.map((t) => {
-        const turnaround = t.turnaround_minutes || t.estimated_minutes || 0;
-        const actual = t.total_working_minutes || 0;
-        let timeDelta = null; // in minutes
-
-        if (t.status === "COMPLETED" || t.status === "APPROVED") {
+        const turnaround = t.turnaround_minutes || est || 0;
+        let timeDelta = null;
+        if (isComplete) {
           if (turnaround > 0) {
-            timeDelta = actual - turnaround; // negative = saved, positive = delayed
+            timeDelta = act - turnaround;
           } else if (t.due_date && t.submitted_at) {
-            // Fallback: compare due_date vs submitted_at
-            const diff =
-              new Date(t.submitted_at).getTime() -
-              new Date(t.due_date).getTime();
+            const diff = new Date(t.submitted_at).getTime() - new Date(t.due_date).getTime();
             timeDelta = Math.round(diff / (1000 * 60));
           }
         }
 
         return {
           id: t.id,
-          title: t.title + (t.is_approval_task ? " (Approval Required)" : ""),
+          title: t.title,
           instance: t.instance?.name || "—",
           client: t.instance?.client?.name || "—",
           status: t.status,
-          estimated_minutes: t.estimated_minutes || 0,
+          estimated_minutes: est,
           turnaround_minutes: turnaround,
-          total_working_minutes: actual,
+          total_working_minutes: act,
           assigned_at: t.assigned_at,
           due_date: t.due_date,
           submitted_at: t.submitted_at,
-          timeDelta, // negative = saved time, positive = delayed
+          timeDelta,
+          is_manual: !!t.is_manual,
+          instance_id: t.instance_id,
         };
       });
 
+      // 8. Occupancy calculation
+      let occupancyPercentage = 0;
+      if (dailyCapacityMinutes > 0) {
+        occupancyPercentage = Math.round((assignedMinutes / dailyCapacityMinutes) * 100);
+      }
+
+      // Check if any incomplete selected task is overdue
+      const hasOverdueTask = memberTasks.some(t => {
+        const isComplete = ["COMPLETED", "APPROVED"].includes(t.status?.toUpperCase());
+        if (!isComplete && t.due_date) {
+          return new Date(t.due_date) < now;
+        }
+        return false;
+      });
+
+      // 9. Smart status rules
+      let workloadStatus = "ON_TIME";
+      if (dailyCapacityMinutes === 0 || assignedMinutes === 0) {
+        workloadStatus = "NO_LOAD";
+      } else if (hasOverdueTask) {
+        workloadStatus = "DELAYED";
+      } else if (remainingMinutes > remainingCapacityFromNow) {
+        workloadStatus = "BEHIND";
+      } else if (remainingMinutes <= remainingCapacityFromNow * 0.8) {
+        // Flag as AHEAD if remaining workload is less than or equal to 80% of remaining capacity from now
+        workloadStatus = "AHEAD";
+      } else {
+        workloadStatus = "ON_TIME";
+      }
+
       // Sort: overdue first, then by due_date
       shapedTasks.sort((a, b) => {
-        const aOverdue =
-          a.due_date &&
-          new Date(a.due_date) < now &&
-          !["COMPLETED", "APPROVED"].includes(a.status)
-        new Date(a.due_date) < now &&
-          !["COMPLETED", "APPROVED"].includes(a.status)
-          ? 0
-          : 1;
-        const bOverdue =
-          b.due_date &&
-          new Date(b.due_date) < now &&
-          !["COMPLETED", "APPROVED"].includes(b.status)
-        new Date(b.due_date) < now &&
-          !["COMPLETED", "APPROVED"].includes(b.status)
-          ? 0
-          : 1;
+        const aOverdue = a.due_date && new Date(a.due_date) < now && !["COMPLETED", "APPROVED"].includes(a.status?.toUpperCase()) ? 0 : 1;
+        const bOverdue = b.due_date && new Date(b.due_date) < now && !["COMPLETED", "APPROVED"].includes(b.status?.toUpperCase()) ? 0 : 1;
         if (aOverdue !== bOverdue) return aOverdue - bOverdue;
         return (a.due_date || "").localeCompare(b.due_date || "");
       });
@@ -565,9 +478,19 @@ export const getWorkloadData = async (c) => {
         completedTasks,
         inProgressTasks,
         lockedTasks,
-        totalMinutes,
-        completedMinutes,
+        totalMinutes: assignedMinutes,
+        completedMinutes: completedAllocatedMinutes,
         tasks: shapedTasks,
+        targetDate: dateStr,
+        dailyCapacityMinutes,
+        assignedMinutes,
+        completedAllocatedMinutes,
+        completedActualMinutes,
+        remainingMinutes,
+        remainingCapacityFromNow,
+        occupancyPercentage,
+        workloadStatus,
+        isNonWorkingDay,
       };
     });
 
@@ -582,12 +505,130 @@ export const getWorkloadData = async (c) => {
 
 export const getMemberTasks = async (c) => {
   try {
-    const companyId = c.get("user").company_id;
+    const user = c.get("user");
+    if (!user) {
+      return c.json({ message: "Unauthorized" }, 401);
+    }
+
+    const isAuthorized = user.platform_role === "admin" || user.platform_role === "controller" || user.workflow_role === "interim_manager";
+    if (!isAuthorized) {
+      return c.json({ message: "Forbidden" }, 403);
+    }
+
+    const companyId = user.company_id;
     const supabase = getSupabase(c.env);
     const userId = c.req.param("userId");
-    const { from, to } = buildDateRange(c.req.query());
+    const query = c.req.query();
 
+    // Verify requested user belongs to authenticated company_id
+    const { data: targetUser, error: targetUserErr } = await supabase
+      .from("users")
+      .select("id, company_id")
+      .eq("id", userId)
+      .limit(1)
+      .single();
+    if (targetUserErr || !targetUser || targetUser.company_id !== companyId) {
+      return c.json({ message: "Member not found in company" }, 404);
+    }
 
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    if (query.date) {
+      if (!datePattern.test(query.date) || isNaN(Date.parse(query.date))) {
+        return c.json({ message: "Invalid date format. Expected YYYY-MM-DD." }, 400);
+      }
+
+      const dateStr = query.date;
+      const fromISO = `${dateStr}T00:00:00.000+05:30`;
+      const toISO = `${dateStr}T23:59:59.999+05:30`;
+
+      // Fetch tasks belonging to company, assigned to user, due on target date
+      const { data: tasks, error: tasksError } = await supabase
+        .from("tasks")
+        .select(`
+          id, title, status, estimated_minutes, total_working_minutes,
+          due_date, assigned_at, submitted_at, approved_at, is_manual, instance_id,
+          instance:instance_id(id, name, status, client:client_id(id, name))
+        `)
+        .eq("company_id", companyId)
+        .eq("assigned_user_id", userId)
+        .gte("due_date", fromISO)
+        .lte("due_date", toISO);
+
+      if (tasksError) return c.json({ message: tasksError.message }, 400);
+
+      // Exclude tasks from paused instances (workflow tasks only)
+      const filteredTasks = (tasks || []).filter(t => {
+        if (t.instance && t.instance.status?.toUpperCase() === "PAUSED") {
+          return false;
+        }
+        return true;
+      });
+
+      // Fetch actual working minutes from performance logs for completed tasks on this date
+      const completedTaskIds = filteredTasks.filter(t => ["COMPLETED", "APPROVED"].includes(t.status?.toUpperCase())).map(t => t.id);
+      let perfLogs = [];
+      if (completedTaskIds.length > 0) {
+        const { data: logs, error: logsError } = await supabase
+          .from("task_performance_logs")
+          .select("task_id, actual_working_minutes")
+          .in("task_id", completedTaskIds);
+        if (!logsError && logs) {
+          perfLogs = logs;
+        }
+      }
+
+      let assignedMinutes = 0;
+      let completedAllocatedMinutes = 0;
+      let completedActualMinutes = 0;
+      let remainingMinutes = 0;
+
+      const taskList = filteredTasks.map(t => {
+        const est = t.estimated_minutes || 0;
+        const isComplete = ["COMPLETED", "APPROVED"].includes(t.status?.toUpperCase());
+
+        // actual working minutes hierarchy
+        const log = perfLogs.find(l => l.task_id === t.id);
+        const act = log && log.actual_working_minutes !== null ? log.actual_working_minutes : (t.total_working_minutes || 0);
+
+        assignedMinutes += est;
+        if (isComplete) {
+          completedAllocatedMinutes += est;
+          completedActualMinutes += act;
+        } else {
+          remainingMinutes += est;
+        }
+
+        return {
+          id: t.id,
+          title: t.title, // title/name using existing field
+          status: t.status,
+          estimated_minutes: est,
+          actual_minutes: act,
+          due_date: t.due_date,
+          assigned_at: t.assigned_at,
+          submitted_at: t.submitted_at,
+          approved_at: t.approved_at,
+          is_manual: !!t.is_manual,
+          instance_id: t.instance_id,
+          taskName: t.title,
+          instance: t.instance?.name || "—",
+          client: t.instance?.client?.name || "—"
+        };
+      });
+
+      return c.json({
+        data: taskList,
+        totals: {
+          assignedMinutes,
+          completedAllocatedMinutes,
+          completedActualMinutes,
+          remainingMinutes
+        }
+      }, 200);
+    }
+
+    // Default range/all behavior if query.date is not specified
+    const { from, to } = buildDateRange(query);
 
     const { data: completedLogs, error: logsError } = await supabase
       .from("task_performance_logs")
@@ -602,7 +643,6 @@ export const getMemberTasks = async (c) => {
       .eq("company_id", companyId)
       .gte("submitted_at", from)
       .lte("submitted_at", to)
-
       .order("submitted_at", { ascending: false });
 
     if (logsError) return c.json({ message: logsError.message }, 400);
@@ -622,7 +662,6 @@ export const getMemberTasks = async (c) => {
 
     if (activeError) return c.json({ message: activeError.message }, 400);
 
-
     const { data: approvalLevels_raw, error: appErr } = await supabase
       .from("task_approval_levels")
       .select(
@@ -640,7 +679,7 @@ export const getMemberTasks = async (c) => {
 
     if (appErr) return c.json({ message: appErr.message }, 400);
 
-    // JS-filter approval levels to exclude paused instances (PostgREST can't filter on nested FK columns)
+    // JS-filter approval levels to exclude paused instances
     const filteredApprovalLevels = (approvalLevels_raw || []).filter(
       (l) => l.task && l.task.instance?.status?.toUpperCase() !== "PAUSED"
     );

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState, Suspense } from 'react';
 
 import { useAuthStore } from '@/lib/zustand/user/user';
 import { useUserStore } from '@/lib/zustand/user/addUser';
@@ -40,7 +40,9 @@ import { useClientApprovalStore } from '@/lib/zustand/client-approvals/client-ap
 import RejectionAnalyticsTab from '@/components/MemberTaskModal/rejection-analytics-tab';
 import SLAExtensionRequestsTab from '@/components/sla-extension/sla-extension-requests-tab';
 import { useSLAExtensionStore } from '@/lib/zustand/sla-extension/sla-extension';
-type Tab = 'overview' | 'users' | 'projects' | 'tasks' | 'clients' | 'permissions' | 'reports' | 'settings' | 'instances' | 'overdue' | 'client-approvals' | 'rejections' | 'sla-requests';
+import WorkloadTab from '@/components/MemberTaskModal/workload_modal';
+
+type Tab = 'overview' | 'users' | 'projects' | 'tasks' | 'clients' | 'permissions' | 'reports' | 'settings' | 'instances' | 'overdue' | 'client-approvals' | 'rejections' | 'sla-requests' | 'workload';
 const VALID_TABS: Tab[] = [
     'overview',
     'users',
@@ -55,6 +57,7 @@ const VALID_TABS: Tab[] = [
     'client-approvals',
     'rejections',
     'sla-requests',
+    'workload',
 ];
 import {
     Users, FolderKanban, CheckSquare, Activity,
@@ -64,7 +67,7 @@ import {
 } from 'lucide-react';
 import { HowToModal } from '@/components/how-to/how-to-modal';
 
-export default function ControllerDashboard() {
+function ControllerDashboardContent() {
     const router = useRouter();
     const searchParams = useSearchParams();
     const { user, isAuthenticated } = useAuthStore();
@@ -345,6 +348,13 @@ export default function ControllerDashboard() {
                     )
                 }
 
+                {/* workload tab */}
+                {
+                    activeTab === 'workload' && (
+                        <WorkloadTab />
+                    )
+                }
+
                 {
                     activeTab === 'settings' && (
                         <CompanySettings />
@@ -359,6 +369,18 @@ export default function ControllerDashboard() {
                 <HowToModal open={isHowToOpen} onOpenChange={setIsHowToOpen} />
             </div>
         </AccessControlProvider>
+    );
+}
+
+export default function ControllerDashboard() {
+    return (
+        <Suspense fallback={
+            <div className="flex min-h-screen items-center justify-center bg-background">
+                <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+            </div>
+        }>
+            <ControllerDashboardContent />
+        </Suspense>
     );
 }
 

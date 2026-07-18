@@ -7,7 +7,7 @@ import { useProjectStore } from '@/lib/zustand/projects/createproject';
 import { useTaskStore } from '@/lib/zustand/tasks/tasks';
 import { useRouter } from 'next/navigation';
 import {
-    Users, FolderKanban, CheckSquare, Activity, LogOut, BarChart3, Settings, Shield, Info
+    Users, FolderKanban, CheckSquare, Activity, LogOut, BarChart3, Settings, Shield, Info, Gauge
 } from 'lucide-react';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
@@ -31,8 +31,9 @@ import { useStatsStore } from '@/lib/zustand/stats/dashboard-stats';
 import OverviewTab from '@/components/dashboard/overview-tab';
 import { useInstanceStore } from '@/lib/zustand/instances/instances';
 import ControllerPerformance from '@/components/dashboard/controller-performance';
+import WorkloadTab from '@/components/MemberTaskModal/workload_modal';
 
-type Tab = 'users' | 'tasks' | 'clients' | 'templates' | 'permissions' | 'reports' | 'settings' | 'holidays' | 'performance';
+type Tab = 'users' | 'tasks' | 'clients' | 'templates' | 'permissions' | 'reports' | 'settings' | 'holidays' | 'performance' | 'workload';
 
 
 export default function AdminDashboard() {
@@ -102,6 +103,7 @@ export default function AdminDashboard() {
         { key: 'clients', label: 'Clients' },
         { key: 'permissions', label: 'Permissions' },
         { key: 'performance', label: 'Performance' },
+        { key: 'workload', label: 'Workload Management' },
         { key: 'reports', label: 'Reports' },
         { key: 'settings', label: 'Settings' },];
 
@@ -356,6 +358,7 @@ export default function AdminDashboard() {
                     { id: 'templates', label: 'Projects', icon: FolderKanban },
                     // { id: 'tasks', label: 'Tasks', icon: CheckSquare },
                     { id: 'clients', label: 'Clients', icon: Activity },
+                    { id: 'workload', label: 'Workload', icon: Gauge },
                     { id: 'reports', label: 'Reports', icon: BarChart3 },
                     { id: 'permissions', label: 'Permissions', icon: Shield },
                     { id: 'settings', label: 'Settings', icon: Settings },
@@ -385,6 +388,12 @@ export default function AdminDashboard() {
             {
                 activeTab === 'performance' && (
                     <ControllerPerformance />
+                )
+            }
+
+            {
+                activeTab === 'workload' && (
+                    <WorkloadTab />
                 )
             }
 
